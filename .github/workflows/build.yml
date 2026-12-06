@@ -31,7 +31,7 @@ jobs:
     steps:
       # Full history and tags: the build number is the commit count, and a shallow
       # clone would make every build number 1.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -101,7 +101,7 @@ jobs:
           fi
 
       - name: Upload ipa
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: MiniWatts-unsigned-ipa
           path: build/export/MiniWatts-unsigned.ipa
@@ -110,7 +110,7 @@ jobs:
       # Kept separately: the ipa is stripped, so a crash report needs this to
       # symbolicate. It is not attached to releases — it is a build-time asset.
       - name: Upload dSYM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: MiniWatts-dSYM
           path: build/DerivedData/Build/Products/Release-iphoneos/*.dSYM
@@ -128,7 +128,7 @@ jobs:
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             build/export/MiniWatts-unsigned.ipa
