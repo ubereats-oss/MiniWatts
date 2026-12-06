@@ -1,0 +1,212 @@
+name: Monitoramento de segurança
+on:
+  pull_request:
+  schedule:
+    - cron: '41 7 * * 2'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: seguranca-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codigo-e-segredos:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Instalar ferramentas verificadas
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --retry 2 --max-time 90 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o gitleaks.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum -c
+          tar -xzf gitleaks.tar.gz gitleaks
+          curl -fsSL --proto '=https' --retry 2 --max-time 90 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o actionlint.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c
+          tar -xzf actionlint.tar.gz actionlint
+      - name: Analisar código e workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! "$RUNNER_TEMP/actionlint" -no-color -shellcheck= -pyflakes= > "$RUNNER_TEMP/actionlint.monitor.log" 2>&1; then
+            rm -f -- "$RUNNER_TEMP/actionlint.monitor.log"
+            echo '::error::O Actionlint encontrou problemas. Faça a triagem no repositório autorizado.'
+            exit 1
+          fi
+          rm -f -- "$RUNNER_TEMP/actionlint.monitor.log"
+          python3 - <<'PY'
+          import ast
+          import pathlib
+          import subprocess
+          files = subprocess.check_output(["git","ls-files","-z"]).split(b"\0")
+          seen = failures = 0
+          for name in filter(None, files):
+              path = pathlib.Path(name.decode("utf-8","surrogateescape"))
+              if path.is_symlink() or not path.is_file():
+                  continue
+              if path.suffix == ".py":
+                  seen += 1
+                  try:
+                      ast.parse(path.read_bytes())
+                  except (SyntaxError, ValueError, UnicodeError):
+                      failures += 1
+              elif path.suffix in (".mjs",".cjs"):
+                  seen += 1
+                  proc = subprocess.run(["node","--check",str(path.resolve())],capture_output=True)
+                  failures += bool(proc.returncode)
+          print(f"Análise sintática: {seen} arquivos Python e módulos JavaScript")
+          if failures:
+              print(f"::error::{failures} arquivos com erro sintático.")
+              raise SystemExit(1)
+          PY
+      - name: Detectar segredos sem exibir valores
+        if: always() && !cancelled()
+        shell: bash
+        env:
+          AUDIT_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          AUDIT_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf -- "$temp"' EXIT
+          printf '[extend]\nuseDefault = true\n' > "$temp/gitleaks.toml"
+          : > "$temp/ignore"
+          scanner="$RUNNER_TEMP/gitleaks"
+          flags=(--config "$temp/gitleaks.toml" --gitleaks-ignore-path "$temp/ignore" --ignore-gitleaks-allow
+            --no-banner --no-color --redact=100 --report-format=json --report-path "$temp/report.json" --exit-code=4)
+          result=0
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$AUDIT_PR_BASE" =~ ^[a-f0-9]{40}$ && "$AUDIT_PR_HEAD" =~ ^[a-f0-9]{40}$ ]]
+            merge_base="$(git merge-base "$AUDIT_PR_BASE" "$AUDIT_PR_HEAD")"
+            "$scanner" git "${flags[@]}" --log-opts="--no-ext-diff --no-textconv $merge_base..$AUDIT_PR_HEAD" . \
+              > "$temp/scanner.log" 2>&1 || result=$?
+          else
+          python3 - "$temp/source" <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+          root=pathlib.Path.cwd().resolve()
+          dest=pathlib.Path(sys.argv[1])
+          dest.mkdir()
+          index=subprocess.check_output(["git","ls-files","--stage","-z"]).split(b"\0")
+          for record in filter(None,index):
+              header, name=record.split(b"\t",1)
+              mode, _, stage=header.split()
+              if stage != b"0":
+                  raise SystemExit("Unmerged entry in checkout.")
+              if mode not in (b"100644",b"100755"):
+                  continue
+              path=pathlib.Path(os.fsdecode(name))
+              source=root/path
+              if path.is_absolute() or ".." in path.parts or source.resolve() != source or not source.is_file():
+                  raise SystemExit("Tracked regular file is missing or points outside the checkout.")
+              result=dest/path
+              result.parent.mkdir(parents=True,exist_ok=True)
+              shutil.copyfile(source,result)
+          PY
+            "$scanner" dir "${flags[@]}" "$temp/source" > "$temp/scanner.log" 2>&1 || result=$?
+          fi
+          if [ "$result" -eq 4 ]; then
+            python3 - "$temp/report.json" <<'PY'
+          from collections import Counter
+          import json
+          import re
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              rows = json.load(f)
+          counts = Counter(str(row.get("RuleID","")) for row in rows)
+          print(f"::error::{len(rows)} sinais de segredo. Consulte a triagem autorizada.")
+          for rule, count in sorted(counts.items()):
+              if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", rule):
+                  print(f"{rule} {count}")
+          PY
+            exit 1
+          fi
+          if [ "$result" -ne 0 ]; then
+            echo '::error::A ferramenta de detecção não concluiu a análise.'
+            exit 1
+          fi
+          echo 'Varredura de segredos concluída sem alertas.'
+
+  dependencias:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Conferir lockfiles com o catálogo público do OSV
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf -- "$temp"' EXIT
+          curl -fsSL --proto '=https' --retry 2 --max-time 90 \
+            https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o "$temp/osv-scanner"
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $temp/osv-scanner" | sha256sum -c
+          chmod 0700 "$temp/osv-scanner"
+          python3 - "$temp/source" <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+          root=pathlib.Path.cwd().resolve()
+          dest=pathlib.Path(sys.argv[1])
+          dest.mkdir()
+          index=subprocess.check_output(["git","ls-files","--stage","-z"]).split(b"\0")
+          for record in filter(None,index):
+              header, name=record.split(b"\t",1)
+              mode, _, stage=header.split()
+              if stage != b"0":
+                  raise SystemExit("Unmerged entry in checkout.")
+              if mode not in (b"100644",b"100755"):
+                  continue
+              path=pathlib.Path(os.fsdecode(name))
+              source=root/path
+              if path.is_absolute() or ".." in path.parts or source.resolve() != source or not source.is_file():
+                  raise SystemExit("Tracked regular file is missing or points outside the checkout.")
+              result=dest/path
+              result.parent.mkdir(parents=True,exist_ok=True)
+              shutil.copyfile(source,result)
+          PY
+          status=0
+          "$temp/osv-scanner" scan source --offline --download-offline-databases --no-call-analysis=go --no-call-analysis=rust \
+            --format=json --recursive --no-ignore "$temp/source" > "$temp/report.json" 2>"$temp/scanner.log" || status=$?
+          if [ "$status" -eq 128 ] && grep -Fqi 'no package sources found' "$temp/scanner.log" "$temp/report.json"; then
+            echo 'Nenhum lockfile reconhecido pelo OSV Scanner neste repositório.'
+            exit 0
+          fi
+          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+            echo '::error::O OSV Scanner não concluiu a análise.'
+            exit 1
+          fi
+          python3 - "$temp/report.json" "$status" <<'PY'
+          import json
+          import re
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as report:
+              data = json.load(report)
+          vulnerabilities = {
+              value["id"]
+              for source in data.get("results") or []
+              for pkg in source.get("packages") or []
+              for value in pkg.get("vulnerabilities") or []
+              if isinstance(value.get("id"), str)
+          }
+          if vulnerabilities or sys.argv[2] != "0":
+              print(f"::error::{len(vulnerabilities)} alertas OSV distintos.")
+              for value in sorted(vulnerabilities):
+                  if re.fullmatch(r"[A-Za-z0-9._-]{1,90}", value):
+                      print(value)
+              raise SystemExit(1)
+          print("Nenhuma vulnerabilidade reportada nos lockfiles analisados.")
+          PY
